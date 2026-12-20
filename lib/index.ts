@@ -109,16 +109,20 @@ function uriEncode(value: string, encodeSlash = true): string {
   return encoded;
 }
 
-function canonicalizePath(pathname: string): string {
+function canonicalizePath(pathname: string): string | null {
   const segments = pathname.split("/").filter((segment) => segment.length > 0);
 
   if (segments.length === 0) {
     return "/";
   }
 
-  return `/${segments
-    .map((segment) => uriEncode(decodeURIComponent(segment), true))
-    .join("/")}`;
+  try {
+    return `/${segments
+      .map((segment) => uriEncode(decodeURIComponent(segment), true))
+      .join("/")}`;
+  } catch {
+    return null;
+  }
 }
 
 function canonicalizeQueryParameters(searchParams: URLSearchParams): string {
@@ -356,7 +360,7 @@ export class R2Server {
       typeof body === "string"
         ? toUtf8Bytes(body)
         : body instanceof Uint8Array
-          ? body
+          ? new Uint8Array(body)
           : new Uint8Array(await new Response(body).arrayBuffer());
 
     this.#buckets.get(bucketName)?.set(objectKey, {
@@ -378,7 +382,15 @@ export class R2Server {
 
   #handleRequest = async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
-    const pathSegments = url.pathname.split("/").filter(Boolean);
+    const rawPathSegments = url.pathname.split("/").filter(Boolean);
+    let pathSegments: string[];
+    try {
+      pathSegments = rawPathSegments.map((segment) =>
+        decodeURIComponent(segment),
+      );
+    } catch {
+      return badRequest("Malformed percent-encoding in request path");
+    }
 
     if (url.pathname === "/health") {
       return jsonResponse({ ok: true });
@@ -406,19 +418,30 @@ export class R2Server {
       return badRequest("Expected an object key");
     }
 
-    if (
-      !this.#isAuthorized(request, route.bucketName) &&
-      !this.#isCustomPresignedRequestAuthorized(
-        request,
-        route.bucketName,
-        route.objectKey,
-      ) &&
-      !this.#isAwsPresignedRequestAuthorized(
-        request,
-        route.bucketName,
-        route.objectKey,
-      )
-    ) {
+    const hasCustomPresignParams =
+      url.searchParams.has("signature") ||
+      url.searchParams.has("expires") ||
+      url.searchParams.has("method");
+    const hasAwsPresignParams =
+      url.searchParams.has("X-Amz-Algorithm") ||
+      url.searchParams.has("X-Amz-Signature") ||
+      url.searchParams.has("X-Amz-Credential");
+
+    const authorized = hasAwsPresignParams
+      ? this.#isAwsPresignedRequestAuthorized(
+          request,
+          route.bucketName,
+          route.objectKey,
+        )
+      : hasCustomPresignParams
+        ? this.#isCustomPresignedRequestAuthorized(
+            request,
+            route.bucketName,
+            route.objectKey,
+          )
+        : this.#isAuthorized(request, route.bucketName);
+
+    if (!authorized) {
       return unauthorized("Missing or invalid bucket API key");
     }
 
@@ -615,6 +638,10 @@ export class R2Server {
       return false;
     }
 
+    if (!/^\d{8}T\d{6}Z$/.test(date) || date.slice(0, 8) !== dateStamp) {
+      return false;
+    }
+
     const credentialRecord = this.#awsCredentials.get(accessKeyId);
     if (
       credentialRecord == null ||
@@ -646,6 +673,9 @@ export class R2Server {
     }
 
     const canonicalUri = canonicalizePath(url.pathname);
+    if (canonicalUri == null) {
+      return false;
+    }
     const canonicalQuery = canonicalizeQueryParameters(url.searchParams);
     const signedHeadersList = signedHeaders
       .split(";")
